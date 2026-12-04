@@ -59,7 +59,7 @@ NULL
 #'   'r' uses R's irlba package.
 #'   'bpcells' uses the experimental BPCells SVD and accepts expression
 #'   in memory or on disk.
-#'   'gram' computes PCA from the feature Gram matrix and returns scores in memory.
+#'   'gram' computes PCA from the feature Gram matrix.
 #' @param verbose (boolean) Print messages
 #' @param device The compute device for lazy PCA. Use \code{"cpu"} (default)
 #'   or \code{"cuda"}. CUDA accelerates sparse matrix products for grouped
@@ -68,6 +68,14 @@ NULL
 #'   With capped scaling, it can also accelerate score projection and split scaling.
 #'   Set \code{BANKSY_GRAM_CUDA_LIB} to the library path.
 #'   Gram PCA and CUDA require a Banksy build that supports those options.
+#'
+#' @param spatial_tiles Optional number of spatial tiles for one ungrouped
+#'   dataset. Requires lazy M=0 PCA, one \code{k_geom} value, and
+#'   \code{spatial_mode = "kNN_median"}. Both backends preserve neighbors across
+#'   tile boundaries and scale over all cells. The \code{"cpp"} backend tiles
+#'   the neighbor search and assembles one sparse graph for Lanczos.
+#'   The \code{"gram"} backend also processes expression one tile at a time.
+#'   CUDA Gram requires a build of the CUDA library with tile support.
 #'
 #' @return A Seurat object. If lazy=FALSE, contains a new assay holding the
 #'   BANKSY matrix. If lazy=TRUE, contains a dimensionality reduction named
@@ -91,7 +99,8 @@ RunBanksy <- function(object, lambda, assay='RNA', slot='data', use_agf=FALSE,
                       parallel=FALSE, num_cores=NULL,
                       lazy=FALSE, npcs=50L, scale_max=10,
                       pca_backend=c("cpp", "r", "bpcells", "gram"),
-                      verbose=TRUE, device=c("cpu", "cuda")) {
+                      verbose=TRUE, device=c("cpu", "cuda"),
+                      spatial_tiles=NULL) {
     # Check packages
     SeuratWrappers:::CheckPackage(package = 'data.table', repository = 'CRAN')
     SeuratWrappers:::CheckPackage(package = 'Matrix', repository = 'CRAN')
@@ -102,6 +111,7 @@ RunBanksy <- function(object, lambda, assay='RNA', slot='data', use_agf=FALSE,
 
     device <- match.arg(device)
     if (!lazy && device == 'cuda') stop('CUDA requires lazy = TRUE')
+    if (!lazy && !is.null(spatial_tiles)) stop('spatial_tiles requires lazy = TRUE')
     # Get data
     data_own <- get_data(object, assay, slot, features, verbose)
 
@@ -155,6 +165,11 @@ RunBanksy <- function(object, lambda, assay='RNA', slot='data', use_agf=FALSE,
 
     locs <- get_locs(object, dimx, dimy, dimz, ndim, data_own,
                      group = if (lazy) NULL else group, verbose)
+    if (!is.null(spatial_tiles)) {
+        Banksy:::.checkSpatialTiles(spatial_tiles, ncol(data_own), group, spatial_mode, k_geom)
+        if (!pca_backend %in% c("cpp", "gram"))
+            stop("spatial_tiles requires the cpp or gram PCA backend")
+    }
     groups_vec <- if (lazy && !is.null(group)) unlist(object[[group]])
     if (!is.null(group) && (!lazy || pca_backend != 'gram' || !is.null(groups_vec))) {
         stag <- if (lazy) .stagger_locs(locs, groups_vec, group, verbose) else locs
@@ -164,16 +179,24 @@ RunBanksy <- function(object, lambda, assay='RNA', slot='data', use_agf=FALSE,
     }
 
     if (lazy && pca_backend == 'gram') {
+        # BPCells slices retain Seurat's full cell list as an attribute.
+        if (inherits(data_own, 'IterableMatrix')) {
+            attr(data_own, 'cells') <- NULL
+            attr(data_own, 'features') <- NULL
+        }
         gram_args <- if ('parallel_bpcells' %in% names(formals(gram_solver))) {
             list(parallel_bpcells = device == 'cuda',
-                 workers = if (device == 'cuda') num_cores, gpu_scaling = TRUE)
+                 workers = if (is.null(spatial_tiles) && device == 'cuda') num_cores,
+                 gpu_scaling = TRUE)
         }
+        if (!is.null(spatial_tiles)) gram_args$spatial_tiles <- spatial_tiles
         if (spatial_mode != 'kNN_median') {
             gram_args <- c(gram_args, neighbor_args[c('n', 'sigma', 'alpha', 'k_spatial')])
         }
         gram <- do.call(gram_solver,
             c(list(data = data_own, coordinates = locs, group = groups_vec,
-                   lambda = lambda, npcs = npcs, split_scale = split.scale,
+                   lambda = lambda, npcs = npcs,
+                   split_scale = is.null(spatial_tiles) && split.scale,
                    scale_max = scale_max, k_geom = k_geom, verbose = verbose,
                    device = device, spatial_mode = spatial_mode),
               gram_args))
@@ -182,7 +205,13 @@ RunBanksy <- function(object, lambda, assay='RNA', slot='data', use_agf=FALSE,
     }
 
     # Per-group lazy path: kNN per group on raw coordinates
-    if (lazy && !is.null(group)) {
+    if (lazy && !is.null(spatial_tiles)) {
+        weights <- Banksy:::.banksy_tiled_weights(locs, spatial_tiles, k_geom)
+        pca_result <- do.call(lazy_pca,
+            c(list(data_own = data_own, group_knn = list(list(weights)),
+                   group_idx = list(seq_len(ncol(data_own)))), pca_args))
+        object <- .store_lazy_result(object, pca_result, assay, assay_name, npcs)
+    } else if (lazy && !is.null(group)) {
         ugroups <- unique(groups_vec)
         group_idx <- if (anyNA(groups_vec)) {
             lapply(ugroups, function(g) which(g == groups_vec))

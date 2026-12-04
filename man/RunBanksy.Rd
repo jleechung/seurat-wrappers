@@ -33,7 +33,8 @@ RunBanksy(
   scale_max = 10,
   pca_backend = c("cpp", "r", "bpcells", "gram"),
   verbose = TRUE,
-  device = c("cpu", "cuda")
+  device = c("cpu", "cuda"),
+  spatial_tiles = NULL
 )
 }
 \arguments{
@@ -117,7 +118,7 @@ Matches Seurat's FastRowScale default of 10.}
 'r' uses R's irlba package.
 'bpcells' uses the experimental BPCells SVD and accepts expression
 in memory or on disk.
-'gram' computes PCA from the feature Gram matrix and returns scores in memory.}
+'gram' computes PCA from the feature Gram matrix.}
 
 \item{verbose}{(boolean) Print messages}
 
@@ -128,6 +129,14 @@ For \code{"gram"}, CUDA accelerates Gram accumulation and eigendecomposition.
 With capped scaling, it can also accelerate score projection and split scaling.
 Set \code{BANKSY_GRAM_CUDA_LIB} to the library path.
 Gram PCA and CUDA require a Banksy build that supports those options.}
+
+\item{spatial_tiles}{Optional number of spatial tiles for one ungrouped
+dataset. Requires lazy M=0 PCA, one \code{k_geom} value, and
+\code{spatial_mode = "kNN_median"}. Both backends preserve neighbors across
+tile boundaries and scale over all cells. The \code{"cpp"} backend tiles
+the neighbor search and assembles one sparse graph for Lanczos.
+The \code{"gram"} backend also processes expression one tile at a time.
+CUDA Gram requires a build of the CUDA library with tile support.}
 }
 \value{
 A Seurat object. If lazy=FALSE, contains a new assay holding the
